@@ -8,6 +8,7 @@ const path = require("path");
 const vscode = require("vscode");
 const { LanguageClient, State, createClientPipeTransport, generateRandomPipeName } = require("vscode-languageclient/node");
 const linkUnderline = require("./link-underline");
+const fleetLib = require("./fleet");
 
 // Written by the wiki's --lsp in its folder, naming the port it listens on.
 const DISCOVERY = path.join(".tw-mcp", "lsp");
@@ -28,17 +29,28 @@ let statusItem = null;
 // The MCP server the wiki's LSP process says it is linked to, or null.
 let mcpServer = null;
 let previewPanel = null;
-let previewPort = null;
+let previewBase = null;
 // Set when the window closes or reloads, before the log channel is disposed.
 let deactivated = false;
 // Restarts run one at a time, so a burst of settings changes cannot leave an earlier client running.
 let restarts = Promise.resolve();
 let restartQueued = false;
+// One client per running wiki, used when nothing names a single wiki for this window.
+let fleet = null;
+let fleetMode = false;
+let fleetTimer = null;
+// True while the user-level wiki stands in because no wiki runs.
+let fallbackMode = false;
 
 const STATUS_ICONS = { none: "$(circle-slash)", starting: "$(sync~spin)", running: "$(book)", stopped: "$(warning)" };
 const STATUS_WORDS = { none: "no wiki", starting: "starting", running: "running", stopped: "not running" };
 
-// A wiki started elsewhere with --lsp is reached over its socket.
+/**
+ * Connects to a wiki started elsewhere with --lsp, over its socket.
+ * @param {string} host - host
+ * @param {number} port - port
+ * @returns {Promise<{reader: object, writer: object}>} Transport
+ */
 function connect(host, port) {
 	return new Promise(function(resolve, reject) {
 		const socket = net.connect(port, host);
@@ -49,7 +61,11 @@ function connect(host, port) {
 	});
 }
 
-// Only a shell finds a command such as tiddlywiki.cmd on Windows, so arguments are quoted for it.
+/**
+ * Quotes an argument for the shell, which is what finds a command such as tiddlywiki.cmd on Windows.
+ * @param {string} arg - argument
+ * @returns {string} Quoted argument
+ */
 function quoteArg(arg) {
 	if(/^[\w\-.:\\/=@+]+$/.test(arg)) {
 		return arg;
@@ -57,14 +73,23 @@ function quoteArg(arg) {
 	return process.platform === "win32" ? '"' + arg + '"' : "'" + arg.replace(/'/g, "'\\''") + "'";
 }
 
-// The wiki process can still print or end after a reload has closed the log.
+/**
+ * Logs a line from the wiki process, unless a reload has closed the log.
+ * @param {string} level - info, warn or error
+ * @param {string} message - line
+ * @returns {void}
+ */
 function logFromChild(level, message) {
 	if(!deactivated) {
 		output[level](message);
 	}
 }
 
-// Each line the wiki prints becomes one log entry, without TiddlyWiki's terminal colours.
+/**
+ * Logs each line a stream prints, without TiddlyWiki's terminal colours.
+ * @param {object} stream - readable stream
+ * @returns {void}
+ */
 function logLines(stream) {
 	let pending = "";
 	stream.on("data", function(chunk) {
@@ -81,8 +106,11 @@ function logLines(stream) {
 	});
 }
 
-// The wiki runs as this window's child: it connects back over a pipe, so its own
-// console output cannot corrupt the protocol, and it ends when the pipe closes.
+/**
+ * A server options function that starts the wiki as this window's child, connected back over a pipe it ends with.
+ * @param {object} wiki - path, command and label
+ * @returns {function(): Promise<{reader: object, writer: object}>} Server options
+ */
 function launch(wiki) {
 	return async function() {
 		const pipeName = generateRandomPipeName(),
@@ -114,13 +142,21 @@ function launch(wiki) {
 	};
 }
 
-// A port written in any settings scope wins over the discovery file.
+/**
+ * The port written in any settings scope, which wins over the discovery file.
+ * @param {object} config - tiddlywiki.lsp configuration
+ * @returns {(number|undefined)} Port
+ */
 function configuredPort(config) {
 	const inspected = config.inspect("port");
 	return inspected.workspaceFolderValue ?? inspected.workspaceValue ?? inspected.globalValue;
 }
 
-// A workspace folder whose tiddlywiki.info asks the editor to start its LSP process.
+/**
+ * A workspace folder whose tiddlywiki.info asks the editor to start its LSP process.
+ * @param {object} folder - workspace folder
+ * @returns {(object|null)} Wiki
+ */
 function readAutostart(folder) {
 	const file = path.join(folder.uri.fsPath, WIKI_INFO);
 	if(folder.uri.scheme !== "file" || !fs.existsSync(file)) {
@@ -150,7 +186,10 @@ function readAutostart(folder) {
 	};
 }
 
-// A -server edition includes the edition it serves, and it is the one meant to run.
+/**
+ * The autostart wiki to run: a -server edition including another autostart wiki, else the first.
+ * @returns {(object|null)} Wiki
+ */
 function autostartWiki() {
 	const wikis = (vscode.workspace.workspaceFolders || []).map(readAutostart).filter(Boolean);
 	return wikis.find(function(wiki) {
@@ -158,9 +197,15 @@ function autostartWiki() {
 	}) || wikis[0] || null;
 }
 
-// For a wiki whose tiddlywiki.info is not yours to change, the workspace settings name it instead.
-function settingsWiki(config) {
-	const setting = config.get("wiki");
+/**
+ * The wiki the settings name: a workspace or folder value, or the user value, which is only a fallback.
+ * @param {object} config - tiddlywiki.lsp configuration
+ * @param {string} level - "workspace" or "user"
+ * @returns {(object|null)} Wiki
+ */
+function settingsWiki(config, level) {
+	const inspected = config.inspect("wiki"),
+		setting = level === "user" ? inspected.globalValue : (inspected.workspaceFolderValue ?? inspected.workspaceValue);
 	if(!setting) {
 		return null;
 	}
@@ -184,11 +229,20 @@ function settingsWiki(config) {
 	};
 }
 
-// The server names itself the same way when no label is given.
+/**
+ * The label a wiki's LSP gets when none is set, as the server names itself.
+ * @param {string} wikiPath - wiki folder
+ * @returns {string} Label
+ */
 function defaultLabel(wikiPath) {
 	return "lsp-" + path.basename(wikiPath);
 }
 
+/**
+ * Tells whether a process id is alive.
+ * @param {number} pid - process id
+ * @returns {boolean} True if the process exists
+ */
 function isAlive(pid) {
 	try {
 		process.kill(pid, 0);
@@ -204,7 +258,11 @@ function isAlive(pid) {
 	}
 }
 
-// Returns the file's data when a running server wrote it, else null.
+/**
+ * The data of a .tw-mcp/lsp file when a running server wrote it.
+ * @param {string} file - path
+ * @returns {(object|null)} Data
+ */
 function readDiscovery(file) {
 	if(!fs.existsSync(file)) {
 		return null;
@@ -217,7 +275,11 @@ function readDiscovery(file) {
 	return data.port && data.pid && isAlive(data.pid) ? data : null;
 }
 
-// The file nearest a document names the wiki that files it.
+/**
+ * The .tw-mcp/lsp file nearest a document, which names the wiki that files it.
+ * @param {string} filePath - document path
+ * @returns {(object|null)} File and data
+ */
 function discoveryAbove(filePath) {
 	let dir = path.dirname(filePath);
 	for(;;) {
@@ -234,6 +296,10 @@ function discoveryAbove(filePath) {
 	}
 }
 
+/**
+ * The .tw-mcp/lsp of the active or an open document's wiki, else the first in workspace folder order.
+ * @returns {Promise<(object|null)>} File and data
+ */
 async function findDiscovery() {
 	const editor = vscode.window.activeTextEditor,
 		documents = (editor ? [editor.document] : []).concat(vscode.workspace.textDocuments);
@@ -261,6 +327,10 @@ async function findDiscovery() {
 	return null;
 }
 
+/**
+ * What this window connects to: a settings port, an autostart or settings wiki, or a discovered --lsp server.
+ * @returns {Promise<(object|null)>} Target
+ */
 async function resolveTarget() {
 	const config = vscode.workspace.getConfiguration("tiddlywiki.lsp"),
 		host = config.get("host"),
@@ -273,7 +343,7 @@ async function resolveTarget() {
 	if(infoWiki) {
 		return { wiki: infoWiki, source: path.join(infoWiki.path, WIKI_INFO), file: null };
 	}
-	const configuredWiki = vscode.workspace.isTrusted ? settingsWiki(config) : null;
+	const configuredWiki = vscode.workspace.isTrusted ? settingsWiki(config, "workspace") : null;
 	if(configuredWiki) {
 		return { wiki: configuredWiki, source: "settings", file: null };
 	}
@@ -290,17 +360,23 @@ async function resolveTarget() {
 	return null;
 }
 
-function buildClient(chosen) {
+/**
+ * Builds the language client for a target, answering the given documents or the default ones.
+ * @param {object} chosen - target with wiki, or host and port
+ * @param {object[]} [selector] - document selector
+ * @returns {object} Language client
+ */
+function buildClient(chosen, selector) {
 	const config = vscode.workspace.getConfiguration("tiddlywiki.lsp");
 	return new LanguageClient(
 		"tiddlywiki.lsp",
-		"TiddlyWiki LSP",
+		"TiddlyWiki LSP" + (selector ? " " + chosen.wiki.label : ""),
 		chosen.wiki ? launch(chosen.wiki) : function() { return connect(chosen.host, chosen.port); },
 		{
 			// The language ids are the ones the tw5-syntax extension already
 			// registers, so both extensions describe the same document rather
 			// than competing for the .tid file type.
-			documentSelector: [
+			documentSelector: selector || [
 				{ scheme: "file", language: "tid" },
 				{ scheme: "file", language: "tiddlywiki5" },
 				// The server's read-only views; a view of JavaScript is left alone.
@@ -322,7 +398,12 @@ function buildClient(chosen) {
 	);
 }
 
-// The footer names the LSP server this window uses and, once linked, its MCP server.
+/**
+ * Shows the footer for the single LSP server this window uses and its linked MCP server.
+ * @param {string} state - none, starting, running or stopped
+ * @param {string} [problem] - message for the tooltip
+ * @returns {void}
+ */
 function showStatus(state, problem) {
 	const label = !target ? null : target.wiki ? target.wiki.label : (target.label || target.host + ":" + target.port),
 		linked = state === "running" && mcpServer,
@@ -349,12 +430,73 @@ function showStatus(state, problem) {
 	statusItem.show();
 }
 
-// A workspace without a wiki is the ordinary case, not a crash: it gets a log
-// line saying how to name one, and a wiki started later with --lsp is followed.
+/**
+ * Shows the footer for the fleet: every running wiki this window has a client for.
+ * @returns {void}
+ */
+function showFleetStatus() {
+	const entries = fleet.entries(),
+		tooltip = new vscode.MarkdownString();
+	setMcpServer(entries.map(function(entry) { return entry.mcpServer; }).find(function(server) { return server && server.browserPort; }) || null);
+	statusItem.text = (entries.length ? STATUS_ICONS.running : STATUS_ICONS.none) + " " +
+		(entries.length ? entries.map(function(entry) { return entry.wiki.label.replace(/^lsp-/, ""); }).join(" · ") : "TiddlyWiki LSP");
+	tooltip.appendMarkdown("**TiddlyWiki LSP**: one server per running wiki");
+	entries.forEach(function(entry) {
+		tooltip.appendMarkdown("\n\n");
+		tooltip.appendText(entry.wiki.label + " (" + entry.state + "): " + entry.wiki.path +
+			(entry.mcpServer && entry.mcpServer.browserPort ? ", browser on port " + entry.mcpServer.browserPort : ""));
+	});
+	if(!entries.length) {
+		tooltip.appendMarkdown("\n\nNo wiki running. Start one with `npm start` in its edition folder.");
+	}
+	tooltip.appendMarkdown("\n\n_Click to show the log_");
+	statusItem.tooltip = tooltip;
+	statusItem.backgroundColor = undefined;
+	statusItem.show();
+}
+
+/**
+ * The client for a document: the single client, else the fleet client whose wiki holds it, else the first.
+ * @param {object} [uri] - document, default the active editor's
+ * @returns {(object|null)} Client and its linked MCP server
+ */
+function clientFor(uri) {
+	if(client) {
+		return { client: client, mcpServer: mcpServer };
+	}
+	if(!fleetMode) {
+		return null;
+	}
+	const document = uri || (vscode.window.activeTextEditor && vscode.window.activeTextEditor.document.uri),
+		entry = fleet.entryFor(document) || fleet.entries()[0];
+	return entry ? { client: entry.client, mcpServer: entry.mcpServer } : null;
+}
+
+/**
+ * Starts the client for the resolved target, or the fleet when no target is configured or discovered.
+ * @returns {Promise<void>}
+ */
 async function start() {
-	const chosen = await resolveTarget();
+	let chosen = await resolveTarget();
 	target = chosen;
 	setMcpServer(null);
+	// Launching wikis found in the workspace runs a command, which only a trusted workspace may do.
+	if(!chosen && vscode.workspace.isTrusted) {
+		fleetMode = true;
+		await fleet.sync();
+		const fallback = fleet.entries().length ? null : userFallback();
+		if(!fallback) {
+			if(!fleet.entries().length) {
+				output.info("No wiki to start or connect to. Start a wiki with --mcp, add an lsp section to the wiki's tiddlywiki.info, set tiddlywiki.lsp.wiki, or start the wiki with --lsp.");
+			}
+			showFleetStatus();
+			return;
+		}
+		fleetMode = false;
+		fallbackMode = true;
+		chosen = { wiki: fallback, source: "user settings, while no wiki runs", file: null };
+		target = chosen;
+	}
 	if(!chosen) {
 		output.info("No wiki to start or connect to. Add an lsp section to the wiki's tiddlywiki.info, set tiddlywiki.lsp.wiki, or start the wiki with --lsp.");
 		showStatus("none");
@@ -396,7 +538,10 @@ async function start() {
 	});
 }
 
-// A restart asked for while another still waits to run is that same restart.
+/**
+ * Stops and starts again; a restart asked for while another waits is that same restart.
+ * @returns {Promise<void>}
+ */
 function restart() {
 	if(!restartQueued) {
 		restartQueued = true;
@@ -410,23 +555,68 @@ function restart() {
 	return restarts;
 }
 
+/**
+ * Stops the single client and the fleet.
+ * @returns {Promise<void>}
+ */
 function stop() {
 	setMcpServer(null);
+	// Clients the fleet started while the fallback ran are kept, so the restart that follows reuses them.
+	const fleetStopped = fleetMode || deactivated ? fleet.stop() : Promise.resolve();
+	fleetMode = false;
+	fallbackMode = false;
 	if(!client) {
-		return Promise.resolve();
+		return fleetStopped;
 	}
 	const running = client;
 	client = null;
-	return running.stop();
+	return Promise.all([fleetStopped, running.stop()]);
 }
 
-// The preview menu shows only while a linked MCP server serves a browser.
+/**
+ * Syncs the fleet with the running wikis shortly after a discovery file changes, once for a burst of events.
+ * @returns {void}
+ */
+function fleetChanged() {
+	if(!fleetMode && !fallbackMode) {
+		return;
+	}
+	clearTimeout(fleetTimer);
+	fleetTimer = setTimeout(async function() {
+		await fleet.sync();
+		const running = fleet.entries().length > 0;
+		// A first wiki replaces the fallback; the last one stopping brings it back.
+		if(fallbackMode ? running : (!running && userFallback())) {
+			restart();
+		} else if(fleetMode) {
+			showFleetStatus();
+		}
+	}, RECONNECT_DELAY_MS);
+}
+
+/**
+ * The user-level tiddlywiki.lsp.wiki, used only while no wiki runs in a trusted workspace.
+ * @returns {(object|null)} Wiki
+ */
+function userFallback() {
+	return vscode.workspace.isTrusted ? settingsWiki(vscode.workspace.getConfiguration("tiddlywiki.lsp"), "user") : null;
+}
+
+/**
+ * Remembers the linked MCP server; the preview menu shows only while it serves a browser.
+ * @param {(object|null)} server - linked server
+ * @returns {void}
+ */
 function setMcpServer(server) {
 	mcpServer = server;
 	vscode.commands.executeCommand("setContext", "tiddlywiki.lsp.browser", !!(server && server.browserPort));
 }
 
-// A .tid file names its tiddler in the title field of its header, which ends at the first blank line.
+/**
+ * The title field of a .tid file's header, which ends at the first blank line.
+ * @param {string} text - file text
+ * @returns {(string|null)} Title
+ */
 function titleOf(text) {
 	for(const line of text.split(/\r?\n/)) {
 		if(!line.trim()) {
@@ -440,15 +630,18 @@ function titleOf(text) {
 	return null;
 }
 
-// Puts the undefined names of the wiki's .tid files into the Problems panel,
-// as information, since the panel leaves hints out.
+/**
+ * Puts the undefined names of the wiki's .tid files into the Problems panel, as information.
+ * @returns {Promise<void>}
+ */
 async function listUndefinedCalls() {
-	if(!client || !client.isRunning()) {
+	const active = clientFor();
+	if(!active || !active.client.isRunning()) {
 		vscode.window.showWarningMessage("TiddlyWiki LSP is not running, so there is no wiki to check.");
 		return;
 	}
 	const summary = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Listing undefined calls and widgets" }, function() {
-		return client.sendRequest("tiddlywiki/undefinedCalls");
+		return active.client.sendRequest("tiddlywiki/undefinedCalls");
 	}).then(null, function(err) {
 		vscode.window.showErrorMessage("Listing undefined calls and widgets failed: " + err.message);
 		return null;
@@ -459,13 +652,18 @@ async function listUndefinedCalls() {
 	}
 }
 
-// Opens the tiddler of a .tid file in the running wiki, beside the editor.
+/**
+ * Opens the tiddler of a .tid file in its running wiki, beside the editor.
+ * @param {object} [uri] - file, default the active editor
+ * @returns {Promise<void>}
+ */
 async function previewInWiki(uri) {
 	const target = uri || (vscode.window.activeTextEditor && vscode.window.activeTextEditor.document.uri);
 	if(!target) {
 		return;
 	}
-	const port = mcpServer && mcpServer.browserPort;
+	const active = clientFor(target),
+		port = active && active.mcpServer && active.mcpServer.browserPort;
 	if(!port) {
 		vscode.window.showWarningMessage("TiddlyWiki LSP: no MCP server with a browser is linked to this wiki. Start the wiki server, for example with npm start.");
 		return;
@@ -476,34 +674,41 @@ async function previewInWiki(uri) {
 		vscode.window.showWarningMessage("TiddlyWiki LSP: " + path.basename(target.fsPath) + " has no title field.");
 		return;
 	}
-	const address = "http://127.0.0.1:" + port + "/#" + encodeURIComponent(title);
+	// The server names the host it serves; an LSP from before tw-mcp 0.23.1 sends only the port.
+	const base = active.mcpServer.browserUrl || "http://127.0.0.1:" + port,
+		address = base + "/#" + encodeURIComponent(title);
 	output.info("Preview " + title + " at " + address);
 	if(!previewPanel) {
 		previewPanel = vscode.window.createWebviewPanel("tiddlywiki.lsp.preview", "Preview", { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true }, { enableScripts: true, retainContextWhenHidden: true });
 		previewPanel.onDidDispose(function() {
 			previewPanel = null;
-			previewPort = null;
+			previewBase = null;
 		});
 	}
 	previewPanel.title = "Preview " + title;
 	// Another tiddler of the same wiki only moves the fragment, so the wiki does not boot again.
-	if(previewPort === port) {
+	if(previewBase === base) {
 		previewPanel.webview.postMessage({ address: address });
 		previewPanel.reveal(previewPanel.viewColumn, true);
 	} else {
-		previewPort = port;
-		previewPanel.webview.html = previewHtml(address, port);
+		previewBase = base;
+		previewPanel.webview.html = previewHtml(address, base);
 	}
 }
 
-// The running wiki in a frame that fills the panel; the page script moves the frame when asked.
-function previewHtml(address, port) {
+/**
+ * The running wiki in a frame that fills the panel; the page script moves the frame when asked.
+ * @param {string} address - wiki URL
+ * @param {string} base - the wiki's origin, eg: http://127.0.0.1:8080
+ * @returns {string} HTML
+ */
+function previewHtml(address, base) {
 	const nonce = crypto.randomBytes(16).toString("base64");
 	return `<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src http://127.0.0.1:${port}; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src ${base}; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';">
 <style nonce="${nonce}">
 	html, body, iframe { margin: 0; padding: 0; border: 0; width: 100%; height: 100%; overflow: hidden; }
 </style>
@@ -522,9 +727,11 @@ function previewHtml(address, port) {
 </html>`;
 }
 
-// A wiki (re)started with --lsp rewrites its file: follow it when it is the
-// wiki this window uses, or when this window has none. A wiki this window
-// started itself is not replaced by one running elsewhere.
+/**
+ * Follows a wiki (re)started with --lsp when it is this window's wiki, or when the window has none.
+ * @param {object} uri - .tw-mcp/lsp file
+ * @returns {void}
+ */
 function discoveryChanged(uri) {
 	const config = vscode.workspace.getConfiguration("tiddlywiki.lsp");
 	if(configuredPort(config) !== undefined || (target && target.wiki)) {
@@ -548,23 +755,47 @@ function discoveryChanged(uri) {
 // so the editor shows the wiki's own text of it, read-only, under this scheme.
 const views = {
 	provideTextDocumentContent: function(uri) {
-		if(!client) {
+		// A view names no wiki, so in the fleet it is served by the wiki of the active editor.
+		const active = clientFor();
+		if(!active) {
 			return "TiddlyWiki LSP is not connected, so this tiddler cannot be shown.";
 		}
-		return client.sendRequest("tiddlywiki/tiddler", { uri: uri.toString() }).then(function(result) {
+		return active.client.sendRequest("tiddlywiki/tiddler", { uri: uri.toString() }).then(function(result) {
 			return result.text;
 		});
 	}
 };
 
+/**
+ * Activates the extension.
+ * @param {object} context - extension context
+ * @returns {void}
+ */
 function activate(context) {
 	// A log channel: the language client writes to it with error() and info().
 	output = vscode.window.createOutputChannel("TiddlyWiki LSP", { log: true });
 	statusItem = vscode.window.createStatusBarItem("tiddlywiki.lsp.status", vscode.StatusBarAlignment.Right, 100);
 	statusItem.name = "TiddlyWiki LSP";
 	statusItem.command = "tiddlywiki.lsp.showOutput";
-	const watcher = vscode.workspace.createFileSystemWatcher(DISCOVERY_GLOB, false, false, true);
+	const watcher = vscode.workspace.createFileSystemWatcher(DISCOVERY_GLOB, false, false, true),
+		connectWatcher = vscode.workspace.createFileSystemWatcher(fleetLib.CONNECT_GLOB);
+	fleet = fleetLib.createFleet({
+		output: output,
+		command: DEFAULT_COMMAND,
+		buildClient: function(wiki, selector) {
+			return buildClient({ wiki: wiki }, selector);
+		},
+		onChange: function() {
+			if(fleetMode) {
+				showFleetStatus();
+			}
+		}
+	});
 	context.subscriptions.push(
+		connectWatcher,
+		connectWatcher.onDidCreate(fleetChanged),
+		connectWatcher.onDidChange(fleetChanged),
+		connectWatcher.onDidDelete(fleetChanged),
 		output,
 		statusItem,
 		vscode.commands.registerCommand("tiddlywiki.lsp.showOutput", function() {
@@ -587,12 +818,16 @@ function activate(context) {
 				return restart();
 			}
 		}),
-		{ dispose: function() { deactivated = true; clearTimeout(reconnectTimer); stop(); } }
+		{ dispose: function() { deactivated = true; clearTimeout(reconnectTimer); clearTimeout(fleetTimer); stop(); } }
 	);
 	linkUnderline.activate(context);
 	restart();
 }
 
+/**
+ * Deactivates the extension.
+ * @returns {Promise<void>}
+ */
 function deactivate() {
 	deactivated = true;
 	return stop();

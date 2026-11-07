@@ -39,8 +39,9 @@ stops it when the window closes. It looks for the wiki in this order:
    includes another wins, so a `-server` edition is chosen over the edition it
    includes.
 
-2. The `tiddlywiki.lsp.wiki` setting, for a wiki whose `tiddlywiki.info` is not
-   yours to change, for example in a `.code-workspace` file:
+2. The `tiddlywiki.lsp.wiki` setting of the workspace or a folder, for a wiki
+   whose `tiddlywiki.info` is not yours to change, for example in a
+   `.code-workspace` file:
 
    ```json
    "settings": {
@@ -57,8 +58,18 @@ stops it when the window closes. It looks for the wiki in this order:
    tiddlywiki ./mywiki --mcp rw listen sse port=8888 --lsp
    ```
 
-The first two run a command from the workspace, so they only happen in a
-trusted workspace.
+4. When none of these names a wiki, every wiki running a tw-mcp server in the
+   workspace, found through its `.tw-mcp/connect` file. Each gets an LSP server
+   of its own, which answers only for its folders: the `-server` edition, the
+   editions it includes, and the plugin named after it, such as
+   `plugins/wikilabs/bundler` for `bundler-server`. Start or stop a wiki, for example with `npm start`, and its LSP
+   server follows, without reloading the window.
+
+5. While no wiki runs, the `tiddlywiki.lsp.wiki` of your user settings, so a
+   window still gets core hovers. The first wiki started replaces it, and it
+   comes back when the last one stops.
+
+All but the third run a command, so they only happen in a trusted workspace.
 
 ## A wiki of its own
 
@@ -83,6 +94,9 @@ The status bar names the LSP server this window uses, for example
 `lsp-mcp-server ⇄ sse-primary`. A spinner means the wiki is still booting, a
 warning that it is not running. The tooltip gives the wiki folder, where it was
 configured and the MCP server's browser port; a click opens the log.
+
+With one LSP server per running wiki, the status bar lists the wikis, as in
+`bundler · uni-link`, and the tooltip gives each one's folder and browser port.
 
 ## Preview in TiddlyWiki
 
