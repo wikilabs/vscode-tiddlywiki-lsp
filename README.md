@@ -170,7 +170,7 @@ commands, settings and activation events, then ask for another reload.
 | Setting | Default | Meaning |
 |---|---|---|
 | `tiddlywiki.lsp.wiki` | | Wiki folder to start when no `tiddlywiki.info` has an `lsp` section: absolute, `${workspaceFolder}/...`, `${workspaceFolder:<name>}/...`, or relative to the first workspace folder |
-| `tiddlywiki.lsp.command` | `tiddlywiki` | Command that boots `tiddlywiki.lsp.wiki` |
+| `tiddlywiki.lsp.command` | `tiddlywiki` | Command that boots `tiddlywiki.lsp.wiki` and every running wiki |
 | `tiddlywiki.lsp.label` | `lsp-<wiki folder name>` | Label of that LSP server in both logs |
 | `tiddlywiki.lsp.host` | `127.0.0.1` | Host of a wiki already running with `--lsp` |
 | `tiddlywiki.lsp.port` | `6009` | Port of a wiki already running with `--lsp`; set, it wins over everything above |

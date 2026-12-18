@@ -781,7 +781,10 @@ function activate(context) {
 		connectWatcher = vscode.workspace.createFileSystemWatcher(fleetLib.CONNECT_GLOB);
 	fleet = fleetLib.createFleet({
 		output: output,
-		command: DEFAULT_COMMAND,
+		// Read at each sync: tw5.com-server gets tw-mcp only from the command's +plugins.
+		get command() {
+			return vscode.workspace.getConfiguration("tiddlywiki.lsp").get("command") || DEFAULT_COMMAND;
+		},
 		buildClient: function(wiki, selector) {
 			return buildClient({ wiki: wiki }, selector);
 		},

@@ -80,7 +80,7 @@
 					"type": "string",
 					"default": "tiddlywiki",
 					"restricted": true,
-					"description": "Command that boots tiddlywiki.lsp.wiki. The wiki folder and --lsp pipe=<name> are appended, e.g. `tiddlywiki +plugins/wikilabs/tw-mcp-core +plugins/wikilabs/tw-mcp`."
+					"description": "Command that boots tiddlywiki.lsp.wiki and every running wiki the extension serves. The wiki folder and --lsp pipe=<name> are appended, e.g. `tiddlywiki +plugins/wikilabs/tw-mcp-core +plugins/wikilabs/tw-mcp`."
 				},
 				"tiddlywiki.lsp.label": {
 					"type": "string",
