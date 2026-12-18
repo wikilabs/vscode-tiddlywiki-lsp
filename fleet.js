@@ -73,12 +73,14 @@ function readJson(file) {
  */
 function serverWikiOf(canonical, infos) {
 	const target = samePath(canonical),
+		serverDir = samePath(canonical + "-server"),
 		usesMcp = function(entry) { return (entry.info.plugins || []).includes(TW_MCP_PLUGIN); };
 	const including = infos.filter(function(entry) {
 		const first = (entry.info.includeWikis || [])[0];
 		return first !== undefined && samePath(path.resolve(entry.dir, typeof first === "string" ? first : first.path)) === target;
 	});
-	return including.find(usesMcp) || including[0] ||
+	// tw5.com-server gets tw-mcp from the command line, and zh-Hant also includes tw5.com first.
+	return including.find(usesMcp) || including.find(function(entry) { return samePath(entry.dir) === serverDir; }) || including[0] ||
 		infos.find(function(entry) { return samePath(entry.dir) === target && usesMcp(entry); }) || null;
 }
 

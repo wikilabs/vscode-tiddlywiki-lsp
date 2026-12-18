@@ -48,6 +48,15 @@ test("an includer that loads tw-mcp wins over one that does not", () => {
 	assert.strictEqual(fleet.serverWikiOf(path.join(ROOT, "bundler"), infos).dir, path.join(ROOT, "bundler-server"));
 });
 
+// TiddlyWiki5's tw5.com-server loads tw-mcp from the command line, and zh-Hant also includes tw5.com first.
+test("without a tw-mcp includer, the -server includer wins over other includers", () => {
+	const infos = [
+		info("zh-Hant", ["tiddlywiki/internals"], [{ path: "../tw5.com", "read-only": true }]),
+		info("tw5.com-server", ["tiddlywiki/tiddlyweb"], ["../tw5.com"])
+	];
+	assert.strictEqual(fleet.serverWikiOf(path.join(ROOT, "tw5.com"), infos).dir, path.join(ROOT, "tw5.com-server"));
+});
+
 test("a wiki that includes nothing and loads tw-mcp is its own server", () => {
 	const infos = [info("solo", ["wikilabs/tw-mcp"])];
 	assert.strictEqual(fleet.serverWikiOf(path.join(ROOT, "solo"), infos).dir, path.join(ROOT, "solo"));
