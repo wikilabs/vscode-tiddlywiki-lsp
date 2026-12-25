@@ -4,7 +4,7 @@
 Pins how the fleet decides which wiki a running tw-mcp primary belongs to and
 which folders each wiki's language client answers for.
 
-Run: node --test test/
+Run: node --test test/fleet.test.js
 
 To replicate by hand in an extension host, start two wikis with `npm start`
 (eg: editions/bundler-server and editions/uni-link-server), open a .tid file of
